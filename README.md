@@ -77,11 +77,11 @@ method and path. Defaults: read and write run; share, delete and removing an acc
 Requires the current [OpenCode](https://opencode.ai) (2.4.2; CLI or Desktop) and [Pixi](https://pixi.sh); macOS or Linux.
 
 ```sh
-git clone https://github.com/p-w-rs/oc-google.git && cd oc-google
+pixi exec git clone https://github.com/p-w-rs/oc-google.git && cd oc-google   # git from conda-forge
 pixi run --locked install          # runs the tests, then installs a verified snapshot into your OpenCode config
 ```
 
-OpenCode picks up the change (or `/reload`). Then follow **Setup** above.
+OpenCode picks up the change by itself (or use `/reload`). Then follow **Setup** above.
 
 ```sh
 pixi run --locked install-status   # what is installed, and whether its files are intact
@@ -89,7 +89,7 @@ pixi run --locked rollback         # back to the previous snapshot
 pixi run --locked uninstall        # removes only this plugin's entry; your data stays
 ```
 
-Updating: `git pull && pixi run --locked install`. Accounts, secrets, sign-ins and permissions live in
+Updating: `pixi exec git pull && pixi run --locked install`. Accounts, secrets, sign-ins and permissions live in
 `~/.local/share/oc-google` and survive updates; move them between computers with **Export** / **Import** in the view
 (an encrypted file). Removing an account revokes the plugin's access at Google.
 
