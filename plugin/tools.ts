@@ -26,12 +26,12 @@ export const USAGE = [
   "Changing who has access (sharing, ownership) and permanent deletes ask the user by default; trashing is an ordinary edit.",
 ].join("\n")
 
-const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(bytes >= 10 * 1024 ** 3 ? 0 : 1)} GB`
 
+// The tool description carries only facts that rarely change. Every change of a tool description makes providers
+// re-read every session's whole conversation, so live numbers stay in the tool's result.
 function describe(account: Account, discovery: Discovery | undefined): string {
   const who = discovery?.email ? `${discovery.name ?? discovery.email} <${discovery.email}>` : "not signed in"
-  const storage = discovery?.storage?.usage !== undefined ? `; ${gb(discovery.storage.usage)}${discovery.storage.limit ? ` of ${gb(discovery.storage.limit)}` : ""} used` : ""
-  return `  ${account.id}: ${who}${storage}${account.preset === "read" ? " (read only)" : ""}${account.label ? ` (${account.label})` : ""}${discovery?.error ? ` [problem: ${discovery.error.slice(0, 160)}]` : ""}`
+  return `  ${account.id}: ${who}${account.preset === "read" ? " (read only)" : ""}${account.label ? ` (${account.label})` : ""}${discovery?.error ? ` [problem: ${discovery.error.slice(0, 160)}]` : ""}`
 }
 
 export function inventory(accounts: readonly Account[], discovery: Record<string, Discovery>): string {

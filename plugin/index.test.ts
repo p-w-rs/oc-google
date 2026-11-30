@@ -152,7 +152,8 @@ test("setup: client ID, secret requested and entered outside the chat, browser s
   assert.ok(account.grantedScopes.includes("https://www.googleapis.com/auth/drive"))
   assert.deepEqual(account.youMay, { read: "allow", write: "allow", share: "ask", delete: "ask" })
   await new Promise(r => setTimeout(r, 30))
-  assert.match(h.tools.get("google_list")!.description, /personal: Pat Lee <pat@example\.com>; 2\.0 GB of 15 GB used/)
+  assert.match(h.tools.get("google_list")!.description, /personal: Pat Lee <pat@example\.com>/)
+  assert.doesNotMatch(h.tools.get("google_list")!.description, /GB/, "storage stays out of the tool description (it would break every session's prompt cache)")
 })
 
 test("sign-in errors: Personal-mode creator mismatch and access denied are explained", async () => {
