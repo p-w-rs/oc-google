@@ -72,6 +72,12 @@ access), **delete** (permanent deletion, emptying the trash), plus edit/remove a
 method and path. Defaults: read and write run; share, delete and removing an account ask. Editable in the GUI
 (`/google`, the Review-pane **+** menu, or **Settings → Google**); **Allow always** on a prompt writes allow.
 
+## In the terminal
+
+The OpenCode TUI has the same view: type `/google` (or pick it in the command palette,
+Ctrl-P). It shows your accounts, your OAuth client's ID and secret, browser sign-in, links for setting up the client, permissions, what agents are waiting for, and export and import. Secrets are typed into a masked field and go straight to the plugin,
+as in the desktop app; the agent only learns that they are set. The desktop app is unchanged.
+
 ## Install
 
 Requires the current [OpenCode](https://opencode.ai) (2.4.3; CLI or Desktop) and [Pixi](https://pixi.sh); macOS or Linux.
