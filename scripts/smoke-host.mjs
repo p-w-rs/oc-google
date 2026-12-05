@@ -46,6 +46,7 @@ const calls = [
   { name: "google_request_secret", input: { account: "personal", purpose: "to sign in" } },
   { name: "google_signin", input: { account: "personal" } },
   { name: "google_signin", input: { account: "personal", wait: 30 } },
+  { name: "google_list", input: {} },
   { name: "google_api", input: { api: "drive", path: "files", query: { q: "trashed = false", fields: "files(id,name,mimeType)" } } },
   { name: "google_api", input: { api: "drive", method: "POST", path: "files/f-doc/permissions", query: { sendNotificationEmail: false }, body: { type: "user", role: "reader", emailAddress: "sam@example.com" } } },
 ]
@@ -122,9 +123,11 @@ try {
   assert.ok(stdout.includes("OC_GOOGLE_SMOKE_COMPLETE"), "run completed")
   assert.doesNotMatch(stderr, /\[oc-google\] (disabled|could not|tool reload failed|skill not registered)/, "no plugin warnings")
   assert.match(descriptions[0], /No Google accounts are configured yet/)
-  assert.match(descriptions.at(-1), /personal: Pat Lee <pat@example\.com>; 2\.0 GB of 15 GB used \(Home\)/, "inventory refreshed live")
+  assert.match(descriptions.at(-1), /personal: Pat Lee <pat@example\.com> \(Home\)/, "inventory refreshed live")
+  assert.doesNotMatch(descriptions.at(-1), /\d+(\.\d+)? GB/, "live data stays out of the tool description (a change would re-read the whole cached request)")
   assert.match(prompts[0], /google/, "the google skill is offered")
   const all = toolResults.join("\n")
+  assert.match(all, /"storageBytes": \{\s*"usage": 2147483648,\s*"limit": 16106127360/, "google_list shows the storage used")
   assert.match(all, /google_request_secret|Settings → Google/, "the agent was told how the user enters the secret")
   assert.match(all, /"status": "done"/, "browser sign-in completed")
   assert.match(all, /Q3 report\.pdf/, "files listed")
