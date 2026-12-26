@@ -26,8 +26,8 @@ verification, no 7-day token expiry, no "unverified app" screen — and only you
    (A missing one shows up later as "… API has not been used in project … or it is disabled"; the plugin names the
    API and links to it.)
 4. In OpenCode, either
-   - open **Settings → Google** (or `/google` in a session), click **Add account**, paste the Client ID and the
-     Client secret, and sign in in the browser; or
+   - open **Settings › Accounts › Google** (or `/google` in a session), click **Add account**, paste the Client ID
+     and the Client secret, and sign in in the browser; or
    - ask your agent ("connect my Google Drive"): it calls `google_account_upsert` with the Client ID and your email,
      then `google_request_secret` — you enter the secret in the Google view (or in a terminal:
      `pixi run secret-set personal`), never in the chat — then `google_signin` and gives you the link; or
@@ -69,14 +69,15 @@ disk, secrets are masked in the output). The same permissions apply: reads and u
 
 Per account: **read**, **write** (create, edit, move, copy, upload, trash), **share** (anything that changes who has
 access), **delete** (permanent deletion, emptying the trash), plus edit/remove account. Each request is classified by
-method and path. Defaults: read and write run; share, delete and removing an account ask. Editable in the GUI
-(`/google`, the Review-pane **+** menu, or **Settings → Google**); **Allow always** on a prompt writes allow.
+method and path. Defaults: read and write run; share, delete and removing an account ask. Editable in the Google tab of
+**Settings › Accounts** in the Desktop app, or with `/google` in the terminal;
+**Allow always** on a prompt writes allow.
 
 ## In the terminal
 
 The OpenCode TUI has the same view: type `/google` (or pick it in the command palette,
 Ctrl-P). It shows your accounts, your OAuth client's ID and secret, browser sign-in, links for setting up the client, permissions, what agents are waiting for, and export and import. Secrets are typed into a masked field and go straight to the plugin,
-as in the desktop app; the agent only learns that they are set. The desktop app is unchanged.
+as in the desktop app; the agent only learns that they are set.
 
 ## Install
 

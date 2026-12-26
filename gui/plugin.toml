@@ -1,0 +1,16 @@
+#:schema ../node_modules/@opencode/plugin-gui/gui-experimental/plugin.schema.json
+id = "oc-google"
+name = "Google"
+version = "1.3.0"
+contract = "1.22"
+entry = "init.ts"
+description = "The Google tab of Settings › Accounts: sign-in and what agents may do"
+capabilities = ["server-rpc"]
+license = "UNLICENSED"
+
+[[settings_search]]
+id = "accounts"
+page = "accounts"
+title = "Accounts › Google"
+description = "Google sign-in and permissions for agents"
+keywords = "google drive docs sheets slides oauth client oc-google export import"
