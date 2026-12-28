@@ -3,7 +3,7 @@ import { homedir as bundleHome } from "node:os"
 import { isAbsolute as isAbsoluteBundle, join as joinBundle } from "node:path"
 import { createHash } from "node:crypto"
 import { decryptBundle, diffRecords, encryptBundle, validName, type EntityPolicy, type SecretValue } from "oc-secure-kit"
-import { API_LIBRARY_URL, APIS, CAPABILITIES, CLIENT_SECRET, defaultEffect, mergeAccount, normalizeAccount, PERSONAL_MODE_URL, requestedScopes, SECRET_NAMES, SETUP_STEPS, validAccountId, type Account } from "./model.js"
+import { API_LIBRARY_URL, APIS, BACKUP_KEY, CAPABILITIES, CLIENT_SECRET, defaultEffect, mergeAccount, normalizeAccount, PERSONAL_MODE_URL, requestedScopes, SECRET_NAMES, SETUP_STEPS, validAccountId, type Account } from "./model.js"
 import type { AccountView, Effect, ImportPreview, StateView } from "./rpc.js"
 import { PLUGIN_ID, type GoogleService } from "./service.js"
 
@@ -40,6 +40,7 @@ export function createAdmin(deps: AdminDeps) {
       return {
         id: account.id, preset: account.preset, ...(account.label && { label: account.label }), ...(account.email && { email: account.email }),
         ...(account.clientId && { clientId: account.clientId }), clientSecret: await service.secretStatus(account),
+        backupKey: !(await service.vault.has(account.id, BACKUP_KEY)) ? "unset" as const : (await service.backups.keyCopied(account)) ? "set" as const : "not copied" as const,
         requested: requestedScopes(account), granted: await service.granted(account),
         ...(discovery?.name && { who: discovery.name }), ...(discovery?.email && { whoEmail: discovery.email }),
         ...(discovery?.storage && { storage: discovery.storage }), ...(discovery?.error && { error: discovery.error }),
@@ -101,8 +102,7 @@ export function createAdmin(deps: AdminDeps) {
   }
 
   async function removeAccount(input: { id: string }) {
-    await service.removeAccount(await requireAccount(input.id))
-    return { removed: input.id }
+    return { removed: input.id, ...await service.removeAccount(await requireAccount(input.id)) }
   }
 
   async function setSecret(input: { id: string; secret: string }) {
@@ -150,9 +150,13 @@ export function createAdmin(deps: AdminDeps) {
 
   async function applyImport(input: BundleInput & { mode: "merge" | "replace" }) {
     const { payload } = await open(await bundleText(input), input.passphrase)
-    if (input.mode === "replace") for (const account of await service.store.list()) { await service.vault.deleteEntity(account.id); await service.policy.removeEntity(account.id) }
+    if (input.mode === "replace") for (const account of await service.store.list()) { await service.forgetSecrets(account); await service.policy.removeEntity(account.id) }
     await service.store.importAll({ accounts: payload.accounts, ...(payload.defaultAccount && { settings: { defaultAccount: payload.defaultAccount } }) }, input.mode === "replace")
-    await service.vault.importValues(payload.secrets, [...new Set(payload.secrets.map(item => item.entity))])
+    // A backup key that is already here stays: encrypted backups made with it could not be opened otherwise.
+    const entities = [...new Set(payload.secrets.map(item => item.entity))]
+    const here = (await service.vault.values()).filter(item => item.name === BACKUP_KEY && entities.includes(item.entity))
+    const secrets = [...payload.secrets.filter(item => item.name !== BACKUP_KEY || !here.some(own => own.entity === item.entity)), ...here]
+    await service.vault.importValues(secrets, entities)
     await service.policy.importEntities(payload.permissions)
     await service.refreshRedactor()
     for (const account of Object.values(payload.accounts)) {
@@ -164,6 +168,8 @@ export function createAdmin(deps: AdminDeps) {
 
   return {
     state, setCells, createAccount, updateAccount, removeAccount, setSecret, exportBundle, previewImport, applyImport,
+    copyBackupKey: async (input: { id: string }) => ({ key: await service.backups.revealKey(await requireAccount(input.id)) }),
+    setBackupKey: async (input: { id: string; secret: string }) => service.backups.enterKey(await requireAccount(input.id), input.secret),
     dismissRequest: async (input: { id: string }) => ({ dismissed: await service.requests.remove({ id: input.id }) }),
     signIn: async (input: { id: string }) => {
       const started = await service.startSignIn(await requireAccount(input.id))

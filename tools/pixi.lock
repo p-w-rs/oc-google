@@ -1,0 +1,114 @@
+version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+  - __linux=4.18
+  - __glibc=2.28
+  - __archspec=0=x86_64
+- name: linux-aarch64
+  virtual-packages:
+  - __unix=0
+  - __linux=4.18
+  - __glibc=2.28
+  - __archspec=0=aarch64
+- name: osx-64
+  virtual-packages:
+  - __unix=0
+  - __osx=13.0
+  - __archspec=0=x86_64
+- name: osx-arm64
+  virtual-packages:
+  - __unix=0
+  - __osx=13.0
+  - __archspec=0=m1
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    packages:
+      linux-64:
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/rclone-1.76.0-h519d9b9_1.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/restic-0.20.0-ha8f183a_0.conda
+      linux-aarch64:
+      - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/rclone-1.76.0-h8f1e559_1.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/restic-0.20.0-h652cbe9_0.conda
+      osx-64:
+      - conda: https://conda.anaconda.org/conda-forge/osx-64/rclone-1.76.1-h012d41a_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/osx-64/restic-0.20.0-h449d1e6_0.conda
+      osx-arm64:
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/rclone-1.76.1-hff5f9cc_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/restic-0.20.0-h7008f13_0.conda
+packages:
+- conda: https://conda.anaconda.org/conda-forge/linux-64/rclone-1.76.0-h519d9b9_1.conda
+  sha256: 3d2095907c415b40f0d10fe1aaf6422ec9d42b4f29a34163b8060db9a7eab452
+  md5: 54f6e29ceed7013a3c22500d8153ee2d
+  license: MIT
+  license_family: MIT
+  run_exports: {}
+  size: 25438174
+  timestamp: 1795269110393
+- conda: https://conda.anaconda.org/conda-forge/linux-64/restic-0.20.0-ha8f183a_0.conda
+  sha256: 2baa512a075509874a1bf94906c42e40cc082ddd0aa0e4a764b2bb19602e1d1f
+  md5: bb6f09d5d827293dbe6bce57b1108a77
+  license: BSD-2-Clause
+  license_family: BSD
+  run_exports: {}
+  size: 11634578
+  timestamp: 1795106872017
+- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/rclone-1.76.0-h8f1e559_1.conda
+  sha256: 07a7d56feb20cb9ee6026c99f13934d83f81eed1be931fd415586c9242ece3de
+  md5: 123fa7536b4abdc9c7591533b6ead36c
+  license: MIT
+  license_family: MIT
+  run_exports: {}
+  size: 22770382
+  timestamp: 1795269121292
+- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/restic-0.20.0-h652cbe9_0.conda
+  sha256: 1d2dfeb6c4a90947b30568019528407923af3b0112c2af99e9709484000eed15
+  md5: 91857a3468fa247d99cb808d56870cbd
+  license: BSD-2-Clause
+  license_family: BSD
+  run_exports: {}
+  size: 10400417
+  timestamp: 1795106817415
+- conda: https://conda.anaconda.org/conda-forge/osx-64/rclone-1.76.1-h012d41a_0.conda
+  sha256: 520920fe373f1d567ee1d2246a96554ddaafa3d0522e060665245b0f6698a0d1
+  md5: d163aa74a497700730f86c4dbb56837b
+  depends:
+  - __osx >=13.0
+  license: MIT
+  license_family: MIT
+  run_exports: {}
+  size: 24079679
+  timestamp: 1796877181059
+- conda: https://conda.anaconda.org/conda-forge/osx-64/restic-0.20.0-h449d1e6_0.conda
+  sha256: 3630049f91668778e50549d6e5ac83c79e5913a2cfca2e1e40d01acb9b7ce98d
+  md5: 7f2e099f517b59187021a4c0f4bbe6c3
+  depends:
+  - __osx >=13.0
+  license: BSD-2-Clause
+  license_family: BSD
+  run_exports: {}
+  size: 11238623
+  timestamp: 1795107537032
+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/rclone-1.76.1-hff5f9cc_0.conda
+  sha256: fff782d4486554ad5fbc728693cfc5d82110b4a8363cbf1316470c453b1fc160
+  md5: 8311e771ec3f0b36f44b19de84d56c2c
+  depends:
+  - __osx >=13.0
+  license: MIT
+  license_family: MIT
+  run_exports: {}
+  size: 22003489
+  timestamp: 1796876696804
+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/restic-0.20.0-h7008f13_0.conda
+  sha256: 990f2da045c09bf84549f48dcb318644cff2b7bd936ebec74e74519356d91f75
+  md5: d625ff36588d43362e8ec875b1ec91ce
+  depends:
+  - __osx >=13.0
+  license: BSD-2-Clause
+  license_family: BSD
+  run_exports: {}
+  size: 10290933
+  timestamp: 1795106868310

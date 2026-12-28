@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { readFile } from "node:fs/promises"
+import { isAbsolute } from "node:path"
 import { fileURLToPath } from "node:url"
 import { installRedaction, PermissionBridge, pluginDataDir, SECURE_KIT_VERSION, sessionRoots, maskModelRequests, ShellSupplier, watchShells, type PermissionHost } from "oc-secure-kit"
 import { createAdmin } from "./admin.js"
@@ -19,17 +20,22 @@ export interface GoogleOptions {
   readonly tokenUrl?: string
   /** Revocation endpoint; default https://oauth2.googleapis.com/revoke. For tests. */
   readonly revokeUrl?: string
-  /** One base URL serving the Drive, Docs, Sheets and Slides paths instead of Google's hosts. For tests. */
+  /** One base URL serving the API paths instead of Google's hosts. For tests. */
   readonly apiBase?: string
+  /** Absolute path for the plugin's own rclone and restic; default `<dataDirectory>/tools`. */
+  readonly toolsDirectory?: string
+  /** Absolute path of a local folder that stands in for Drive in backups. For tests. */
+  readonly backupFolder?: string
 }
 
-const KEYS = ["dataDirectory", "authUrl", "tokenUrl", "revokeUrl", "apiBase"] as const
+const KEYS = ["dataDirectory", "authUrl", "tokenUrl", "revokeUrl", "apiBase", "toolsDirectory", "backupFolder"] as const
 const URLS = ["authUrl", "tokenUrl", "revokeUrl", "apiBase"] as const
 
 export function parseOptions(raw: unknown): GoogleOptions {
   const options = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   for (const key of KEYS) if (options[key] !== undefined && typeof options[key] !== "string") throw new Error(`${PLUGIN_ID}: ${key} must be a string`)
   for (const key of URLS) if (options[key] !== undefined && !/^https?:\/\//.test(options[key] as string)) throw new Error(`${PLUGIN_ID}: ${key} must be an http(s) URL`)
+  for (const key of ["toolsDirectory", "backupFolder"]) if (options[key] !== undefined && !isAbsolute(options[key] as string)) throw new Error(`${PLUGIN_ID}: ${key} must be an absolute path`)
   return Object.fromEntries(KEYS.filter(key => options[key] !== undefined).map(key => [key, options[key]])) as GoogleOptions
 }
 
@@ -47,6 +53,7 @@ export function createPlugin(): Plugin.Plugin {
         const { dataDirectory, ...endpoints } = parseOptions(ctx.options)
         const service = await GoogleService.open(pluginDataDir(PLUGIN_ID, dataDirectory), endpoints)
         registrations.push({ dispose: () => service.dispose() })
+        void service.tools.ensure().then(() => service.tools.prune()).catch(error => warn("could not install its own rclone and restic", error))
         const root = sessionRoots(async sessionID => (await ctx.session.get({ sessionID: sessionID as never })).parentID ?? undefined)
         const bridge = new PermissionBridge({ plugin: PLUGIN_ID, policy: service.policy, fallback: defaultEffect, root })
         registrations.push(await bridge.install(ctx.permission as unknown as PermissionHost))

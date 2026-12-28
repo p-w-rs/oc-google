@@ -1,17 +1,23 @@
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
-import { PolicyStore, SecretRequests, Vault } from "oc-secure-kit"
+import { PolicyStore, SecretRequests, ToolEnv, Vault } from "oc-secure-kit"
 import plugin, { createPlugin, parseOptions, PLUGIN_ID } from "./index.js"
 import { CLIENT_ID, CLIENT_SECRET, startFakeGoogle, type FakeGoogle } from "./testgoogle.js"
 
 const dirs: string[] = []
 let fake: FakeGoogle
-before(async () => { fake = await startFakeGoogle() })
+/** The plugin's own rclone and restic, installed once per tools version and shared by the test runs. */
+const TOOLS_DIR = fileURLToPath(new URL("../.local/test-tools/", import.meta.url))
+before(async () => {
+  await new ToolEnv({ plugin: "oc-google", manifestDir: fileURLToPath(new URL("../tools/", import.meta.url)), dir: TOOLS_DIR }).ensure(line => console.log(line))
+  fake = await startFakeGoogle()
+})
 after(async () => { await fake.stop(); await Promise.all(dirs.map(dir => rm(dir, { recursive: true, force: true }))) })
 
 type Effect = "allow" | "ask" | "deny"
@@ -30,7 +36,7 @@ async function host(reply: "approve" | "reject" = "approve", options: Record<str
   const registration = (list: unknown[], item: unknown) => { list.push(item); return { dispose: async () => { const i = list.indexOf(item); if (i >= 0) list.splice(i, 1) } } }
   const rebuild = () => { tools.clear(); for (const transform of transforms) transform({ add: (tool: Tool) => tools.set(tool.name, tool) }) }
   const ctx = {
-    options: { dataDirectory: dir, authUrl: fake.authUrl, tokenUrl: fake.tokenUrl, revokeUrl: fake.revokeUrl, apiBase: fake.apiBase, ...options },
+    options: { dataDirectory: dir, toolsDirectory: TOOLS_DIR, authUrl: fake.authUrl, tokenUrl: fake.tokenUrl, revokeUrl: fake.revokeUrl, apiBase: fake.apiBase, ...options },
     session: { get: async () => ({ parentID: undefined, location: { directory: dir } }), hook: async () => ({ dispose: async () => {} }) },
     permission: {
       hook: async (_: string, callback: any) => registration(hooks.evaluate, callback),
@@ -101,7 +107,7 @@ async function host(reply: "approve" | "reject" = "approve", options: Record<str
 test("identity, tools, skill, and safe failure", async () => {
   assert.equal(plugin.id, PLUGIN_ID)
   const h = await host()
-  assert.equal(h.tools.size, 9)
+  assert.equal(h.tools.size, 13)
   assert.equal(h.skills[0]!.id, "google")
   assert.match(h.skills[0]!.content, /write backwards/i)
   assert.match(h.tools.get("google_list")!.description, /No Google accounts are configured yet/)
@@ -129,7 +135,7 @@ test("setup: client ID, secret requested and entered outside the chat, browser s
   const state = await h.rpc().state({})
   assert.deepEqual(state.requests.map((r: { entity: string; label: string; purpose: string }) => [r.entity, r.label, r.purpose]), [["personal", "client secret for personal", "to sign in to Drive"]])
   assert.match(state.setup.join(" "), /auth\/overview\/personal.*Desktop app/)
-  assert.equal(state.links.apis.length, 4)
+  assert.equal(state.links.apis.length, 5)
   await assert.rejects(h.rpc().setSecret({ id: "personal", secret: "short" }), /does not look like/)
   await h.enterSecret()
   assert.deepEqual((await h.rpc().state({})).requests, [], "the request is cleared once the secret is set")
@@ -150,7 +156,7 @@ test("setup: client ID, secret requested and entered outside the chat, browser s
   for (let i = 0; i < 100 && !account?.signedInAs; i++) { account = (await h.call("google_list", {})).accounts[0]; await new Promise(r => setTimeout(r, 30)) }
   assert.equal(account.signedInAs, "Pat Lee <pat@example.com>")
   assert.ok(account.grantedScopes.includes("https://www.googleapis.com/auth/drive"))
-  assert.deepEqual(account.youMay, { read: "allow", write: "allow", share: "ask", delete: "ask" })
+  assert.deepEqual(account.youMay, { read: "allow", write: "allow", share: "ask", delete: "ask", overwrite: "ask" })
   await new Promise(r => setTimeout(r, 30))
   assert.match(h.tools.get("google_list")!.description, /personal: Pat Lee <pat@example\.com>/)
   assert.doesNotMatch(h.tools.get("google_list")!.description, /GB/, "storage stays out of the tool description (it would break every session's prompt cache)")
@@ -198,7 +204,9 @@ test("API calls: reads and edits run; sharing and permanent deletes ask; trash i
   assert.equal(fake.permissions.length, before, "nothing shared when rejected")
   await (await h.policy()).setCells([{ entity: "personal", row: { agent: "plan" }, capability: "write", effect: "deny" }])
   await assert.rejects(h.call("google_api", { api: "docs", method: "POST", path: "documents/f-doc:batchUpdate", body: { requests: [] } }, "plan"), /Denied by the oc-google permissions table \(write on personal\)/)
-  await assert.rejects(h.call("google_api", { path: "https://evil.example/drive/v3/files" }), /Only Google Drive, Docs, Sheets and Slides API URLs/)
+  const activity = await h.call("google_api", { api: "activity", method: "POST", path: "activity:query", body: { itemName: "items/f-9", pageSize: 5 } })
+  assert.equal(activity.activities[0].targets[0].driveItem.name, "items/f-9")
+  await assert.rejects(h.call("google_api", { path: "https://evil.example/drive/v3/files" }), /Only Google Drive, Docs, Sheets, Slides and Drive Activity API URLs/)
   await assert.rejects(h.call("google_api", { path: "files" }), /Cannot tell which API/)
   await assert.rejects(h.call("google_api", { api: "drive", path: "files", headers: { Authorization: "x" } }), /not allowed/)
   await assert.rejects(h.call("google_api", { api: "drive", path: "files/nope" }), /404 notFound: File not found/)
@@ -387,5 +395,147 @@ test("rclone: the gdrive: remote gets the signed-in account (env only, masked); 
   const own = await h.shell("rclone lsd gdrive: 2>/dev/null; true", env)
   assert.equal(own.env.RCLONE_CONFIG_GDRIVE_TYPE, undefined, "the user's own [gdrive] remote wins")
   assert.match(own.text, /defines \[gdrive\]/)
+  await h.cleanup()
+})
+
+/** A signed-in host whose backups go to a local folder instead of Drive, and a folder to back up. */
+async function backupHost(reply: "approve" | "reject" = "approve", drive?: string) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ocg-backup-")))
+  dirs.push(root)
+  const h = await host(reply, { backupFolder: drive ?? join(root, "drive") })
+  await mkdir(drive ?? join(root, "drive"), { recursive: true })
+  await h.call("google_account_upsert", { id: "personal", clientId: CLIENT_ID })
+  const source = join(root, "work")
+  await mkdir(join(source, "sub", "empty"), { recursive: true })
+  await mkdir(join(source, "node_modules", "x"), { recursive: true })
+  await writeFile(join(source, "node_modules", "x", "i.js"), "1")
+  await writeFile(join(source, "a.txt"), "one")
+  await writeFile(join(source, "gone.txt"), "will be deleted")
+  await writeFile(join(source, "sub", "b ü'q [1].txt"), "bee")
+  await writeFile(join(source, "run.sh"), "#!/bin/sh\n")
+  await chmod(join(source, "run.sh"), 0o750)
+  await symlink("a.txt", join(source, "link"))
+  return { ...h, root, source, drive: drive ?? join(root, "drive") }
+}
+const names = async (folder: string) => (await readdir(folder, { recursive: true })).sort()
+const ALL = ["a.txt", "gone.txt", "link", "run.sh", "sub", "sub/b ü'q [1].txt", "sub/empty"]
+
+for (const style of ["mirror", "encrypted"] as const) test(`backup (${style}): every state is restorable, nothing is overwritten without asking, old states can go`, async () => {
+  const h = await backupHost()
+  const { source, root } = h
+  await assert.rejects(h.call("google_backup", { source }), /Choose style/)
+  const first = await h.call("google_backup", { source, style })
+  assert.equal(first.status, "ok", JSON.stringify(first))
+  assert.equal(first.added, style === "mirror" ? 5 : 4)
+  assert.equal(!!first.tellUser, style === "encrypted", "the user is asked to keep a copy of the key")
+  await writeFile(join(source, "a.txt"), "two!")
+  await rm(join(source, "gone.txt"))
+  await writeFile(join(source, "new.txt"), "new")
+  const second = await h.call("google_backup", { source })
+  assert.deepEqual([second.status, second.changed, second.style], ["ok", 1, style])
+  await writeFile(join(source, "a.txt"), "three")
+  const third = await h.call("google_backup", { source })
+  assert.equal(third.changed, 1)
+
+  const listed = await h.call("google_backup_list", { name: "work" })
+  assert.equal(listed.snapshots.length, 3)
+  const [newest, middle, oldest] = listed.snapshots.map((item: { id: string }) => item.id)
+  assert.equal((await h.call("google_backup_list", {})).backups[0].last.id, newest)
+
+  const preview = await h.call("google_restore", { name: "work", snapshot: oldest })
+  assert.match(preview.next, /Nothing was restored/)
+  await assert.rejects(lstat(preview.preview.to), /ENOENT/)
+  const back = async (snapshot: string, to: string, more = {}) => h.call("google_restore", { name: "work", snapshot, to, apply: true, ...more })
+  await back(oldest, join(root, "r1"))
+  assert.deepEqual(await names(join(root, "r1")), ALL)
+  assert.equal(await readFile(join(root, "r1", "a.txt"), "utf8"), "one")
+  assert.equal((await stat(join(root, "r1", "run.sh"))).mode & 0o777, 0o750)
+  assert.ok((await lstat(join(root, "r1", "link"))).isSymbolicLink())
+  await back(middle, join(root, "r2"))
+  assert.equal(await readFile(join(root, "r2", "a.txt"), "utf8"), "two!")
+  assert.ok(!(await names(join(root, "r2"))).includes("gone.txt"))
+  await back(oldest, join(root, "r3"), { path: "sub" })
+  assert.deepEqual(await names(join(root, "r3")), ["sub", "sub/b ü'q [1].txt", "sub/empty"])
+
+  h.prompts.length = 0
+  const over = await back(oldest, source)
+  assert.deepEqual(h.prompts.map(prompt => prompt.action.split(/[.:]/).at(-1)).filter(action => /overwrite/.test(action!)).length, 1, JSON.stringify(h.prompts))
+  assert.equal(await readFile(join(source, "a.txt"), "utf8"), "one")
+  assert.equal(await readFile(join(source, "new.txt"), "utf8"), "new", "files that are not in the backup stay")
+  assert.equal(await readFile(join(over.replacedFilesKeptIn, "a.txt"), "utf8"), "three")
+
+  assert.equal((await h.call("google_backup_prune", { name: "work", keepLast: 2 })).preview.removeCount, 1)
+  const pruned = await h.call("google_backup_prune", { name: "work", keepLast: 2, apply: true })
+  assert.deepEqual(pruned.removed, [oldest])
+  await assert.rejects(back(oldest, join(root, "r4")), /No backup/)
+  await back(middle, join(root, "r5"))
+  assert.equal(await readFile(join(root, "r5", "a.txt"), "utf8"), "two!", "a kept state is whole after a prune")
+  assert.deepEqual((await readdir(root)).filter(name => /restoring/.test(name)), [], "no staging folders are left")
+  await h.cleanup()
+})
+
+test("backup: refusals that protect existing backups and local files", async () => {
+  const h = await backupHost()
+  const { source, root } = h
+  await h.call("google_backup", { source, style: "mirror" })
+  await assert.rejects(h.call("google_backup", { source, style: "encrypted" }), /is mirror; use another name/)
+  await rename(source, join(root, "moved"))
+  await mkdir(source)
+  await assert.rejects(h.call("google_backup", { source }), /is empty; the backup was left/)
+  await assert.rejects(h.call("google_backup", { source: join(root, "moved"), name: "work" }), /sourceMoved/)
+  assert.equal((await h.call("google_backup", { source: join(root, "moved"), name: "work", sourceMoved: true })).changed, 0)
+  await assert.rejects(h.call("google_backup", { source: h.dir, style: "mirror" }), /stored sign-ins/)
+  await assert.rejects(h.call("google_backup", { source: join(root, "moved"), name: "../x", style: "mirror" }), /name must be/)
+  await assert.rejects(h.call("google_restore", { name: "work", path: "../../etc" }), /inside the backup/)
+  // A damaged file in Drive is noticed, and the target stays untouched.
+  const computer = (await h.call("google_backup_list", {})).thisComputer
+  await writeFile(join(h.drive, "Backups", computer, "work", "current", "a.txt"), "bad")
+  await assert.rejects(h.call("google_restore", { name: "work", to: join(root, "out"), apply: true }), /differ from the backup's list: a\.txt[\s\S]*not touched/)
+  await assert.rejects(lstat(join(root, "out")), /ENOENT/)
+  await h.cleanup()
+  const no = await backupHost("reject")
+  await no.call("google_backup", { source: no.source, style: "mirror" })
+  await assert.rejects(no.call("google_restore", { name: "work", to: no.source, apply: true }))
+  assert.equal(await readFile(join(no.source, "a.txt"), "utf8"), "one")
+  await no.cleanup()
+})
+
+test("backup key: hidden from agents, shown to the user, kept when the account goes, checked when entered", async () => {
+  const h = await backupHost()
+  await h.call("google_backup", { source: h.source, style: "encrypted" })
+  const view = async (from: typeof h) => (await from.rpc().state({})).accounts[0].backupKey
+  assert.equal(await view(h), "not copied")
+  const { key } = await h.rpc().copyBackupKey({ id: "personal" })
+  assert.match(key, /^[\w-]{43}$/)
+  assert.equal(await view(h), "set")
+  const seen = JSON.stringify([await h.call("google_backup_list", {}), await h.call("google_backup_list", { name: "work" }), await h.call("google_list", {})])
+  assert.ok(!seen.includes(key) && !/Save a copy/.test(seen))
+  assert.ok(!(await readFile(join(h.drive, "Backups", JSON.parse(seen)[0].thisComputer, "work", "backup.json"), "utf8")).includes(key))
+  await h.call("google_account_remove", { account: "personal" })
+  await h.call("google_account_upsert", { id: "personal", clientId: CLIENT_ID })
+  assert.equal((await h.rpc().copyBackupKey({ id: "personal" })).key, key)
+
+  // Another computer with the same Drive.
+  const other = await backupHost("approve", h.drive)
+  await assert.rejects(other.call("google_backup", { source: other.source, name: "mine", style: "encrypted" }), /does not have their key/)
+  await assert.rejects(other.rpc().setBackupKey({ id: "personal", secret: "x".repeat(43) }), /does not open/)
+  assert.equal(await view(other), "unset")
+  assert.deepEqual(await other.rpc().setBackupKey({ id: "personal", secret: key }), { opens: 1 })
+  const computer = (await other.call("google_backup_list", {})).backups[0].computer
+  await other.call("google_restore", { name: "work", computer, to: join(other.root, "r"), apply: true })
+  assert.deepEqual(await names(join(other.root, "r")), ALL)
+  await other.cleanup()
+  await h.cleanup()
+})
+
+test("restic and scripts get the remote too; the plugin's own rclone and restic fill in when missing", async () => {
+  const h = await host()
+  await h.signIn()
+  const env = { HOME: h.dir, RCLONE_CONFIG: "" }
+  const restic = await h.shell("restic -r rclone:gdrive:x snapshots --help >/dev/null; command -v restic", env)
+  assert.equal(restic.env.RCLONE_CONFIG_GDRIVE_TYPE, "drive")
+  assert.match(restic.text, /shims\/restic/)
+  assert.equal((await h.shell("OC_GOOGLE_ACCOUNT=personal ./backup.sh 2>/dev/null; true", env)).env.RCLONE_CONFIG_GDRIVE_TYPE, "drive")
+  assert.equal((await h.shell("./backup.sh 2>/dev/null; true", env)).env.RCLONE_CONFIG_GDRIVE_TYPE, undefined)
   await h.cleanup()
 })

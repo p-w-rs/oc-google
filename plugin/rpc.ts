@@ -22,6 +22,8 @@ export const GoogleRpc = {
     updateAccount: { input: object({ id, clientId: { type: ["string", "null"] }, email: { type: ["string", "null"] }, preset: { enum: ["full", "read", "custom"] }, scopes: { type: ["array", "null"], items: { type: "string" } }, label: { type: ["string", "null"] } }, ["id"]), output, errors },
     removeAccount: { input: object({ id }, ["id"]), output, errors },
     setSecret: { input: object({ id, secret: { type: "string", minLength: 1, maxLength: 1024 } }, ["id", "secret"]), output, errors },
+    copyBackupKey: { input: object({ id }, ["id"]), output, errors },
+    setBackupKey: { input: object({ id, secret: { type: "string", minLength: 1, maxLength: 1024 } }, ["id", "secret"]), output, errors },
     dismissRequest: { input: object({ id: { type: "string" } }, ["id"]), output, errors },
     signIn: { input: object({ id }, ["id"]), output, errors },
     cancelSignIn: { input: object({ id }, ["id"]), output, errors },
@@ -44,6 +46,8 @@ export interface AccountView {
   readonly preset: string
   readonly clientId?: string
   readonly clientSecret: "set" | "unset"
+  /** The key of the encrypted backups; "not copied" until the user has taken a copy. */
+  readonly backupKey: "set" | "not copied" | "unset"
   readonly requested: readonly string[]
   readonly granted: readonly string[]
   readonly who?: string

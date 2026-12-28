@@ -87,6 +87,7 @@ export async function startFakeGoogle(options: { owner?: string } = {}): Promise
         return { status: 403, body: { error: { code: 403, message: `Google ${name} API has not been used in project 123456789012 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/${service}/overview?project=123456789012 then retry.`, status: "PERMISSION_DENIED", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "SERVICE_DISABLED", domain: "googleapis.com", metadata: { service, consumer: "projects/123456789012", serviceTitle: `Google ${name[0]!.toUpperCase()}${name.slice(1)} API` } }] } } }
       }
     }
+    if (p === "/v2/activity:query" && method === "POST") return { status: 200, body: { activities: [{ primaryActionDetail: { edit: {} }, targets: [{ driveItem: { name: json()?.itemName ?? "items/f-1", title: "Plan" } }] }] } }
     if (p === "/drive/v3/about") return { status: 200, body: { user: { displayName: "Pat Lee", emailAddress: owner }, storageQuota: { limit: "16106127360", usage: "2147483648" } } }
     if (p === "/drive/v3/files" && method === "GET") {
       const q = url.searchParams.get("q") ?? ""
@@ -217,7 +218,7 @@ export async function startFakeGoogle(options: { owner?: string } = {}): Promise
       }
       return send(res, 400, { error: { code: 400, message: "bad uploadType" } })
     }
-    if (/^\/(drive\/v3|v1\/documents|v4\/spreadsheets|v1\/presentations)(\/|:|$)/.test(path)) {
+    if (/^\/(drive\/v3|v1\/documents|v4\/spreadsheets|v1\/presentations|v2\/activity)(\/|:|$)/.test(path)) {
       const token = req.headers.authorization?.replace(/^Bearer /, "") ?? ""
       if (!(access.get(token)! > Date.now())) return send(res, 401, { error: { code: 401, message: "Request had invalid authentication credentials.", status: "UNAUTHENTICATED" } })
       const result = await api(req, req.method!, url, await read(req))

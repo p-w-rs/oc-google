@@ -8,7 +8,7 @@ const CLIENT = "123456789012-abcdefgh12345678.apps.googleusercontent.com"
 test("accounts: defaults, presets and validation; secrets are refused", () => {
   const account = normalizeAccount({ id: "personal", clientId: CLIENT, email: "Pat@Example.COM" }, new Date(0))
   assert.deepEqual(account, { id: "personal", preset: "full", clientId: CLIENT, email: "pat@example.com", updatedAt: "1970-01-01T00:00:00.000Z" })
-  assert.deepEqual(requestedScopes(account), ["openid", "email", "https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/documents", "https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/presentations"])
+  assert.deepEqual(requestedScopes(account), ["openid", "email", "https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/documents", "https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/presentations", "https://www.googleapis.com/auth/drive.activity.readonly"])
   const read = requestedScopes(normalizeAccount({ id: "r", preset: "read" }))
   assert.ok(read.includes("https://www.googleapis.com/auth/drive.readonly") && read.every(scope => !/\/(drive|documents|spreadsheets|presentations)$/.test(scope)))
   assert.deepEqual(requestedScopes(normalizeAccount({ id: "c", preset: "custom", scopes: ["drive.file", "openid"] })), ["https://www.googleapis.com/auth/drive.file", "openid"])
@@ -29,10 +29,12 @@ test("paths resolve to the right API and host prefix", () => {
   assert.deepEqual(resolveApi("spreadsheets/s1/values/Sheet1!A1:B2", "sheets"), { api: "sheets", path: "/v4/spreadsheets/s1/values/Sheet1!A1:B2" })
   assert.deepEqual(resolveApi("/v1/presentations/p1:batchUpdate"), { api: "slides", path: "/v1/presentations/p1:batchUpdate" })
   assert.deepEqual(resolveApi("https://sheets.googleapis.com/v4/spreadsheets/s1"), { api: "sheets", path: "/v4/spreadsheets/s1" })
-  assert.throws(() => resolveApi("https://evil.example/drive/v3/files"), /Only Google Drive, Docs, Sheets and Slides API URLs/)
+  assert.throws(() => resolveApi("https://evil.example/drive/v3/files"), /Only Google Drive, Docs, Sheets, Slides and Drive Activity API URLs/)
   assert.throws(() => resolveApi("https://docs.googleapis.com/drive/v3/files"), /does not serve/)
   assert.throws(() => resolveApi("files"), /Cannot tell which API/)
   assert.throws(() => resolveApi("/v1/documents/x", "sheets"), /is a docs path/)
+  assert.deepEqual(resolveApi("activity:query", "activity"), { api: "activity", path: "/v2/activity:query" })
+  assert.equal(classifyRequest("POST", resolveApi("https://driveactivity.googleapis.com/v2/activity:query")), "read")
   assert.throws(() => resolveApi("presentations/x", "docs"), /not a docs path/)
   assert.equal(withQuery("/drive/v3/files?pageSize=5", { q: "name contains 'a b'", fields: "files(id,name)" }), "/drive/v3/files?pageSize=5&q=name%20contains%20%27a%20b%27&fields=files%28id%2Cname%29")
 })
@@ -64,7 +66,7 @@ test("requests are classified: read, write, share (who has access), delete (perm
 
 test("defaults: reads and own edits allowed; sharing, permanent deletes and removing an account ask", () => {
   for (const capability of ["read", "write", "manage"]) assert.equal(defaultEffect(capability), "allow")
-  for (const capability of ["share", "delete", "remove"]) assert.equal(defaultEffect(capability), "ask")
+  for (const capability of ["share", "delete", "overwrite", "remove"]) assert.equal(defaultEffect(capability), "ask")
 })
 
 test("exports: defaults per type, formats by extension or MIME type", () => {
@@ -102,7 +104,14 @@ test("sign-in and API errors explained in plain words", () => {
 
 test("rclone commands: which use gdrive: and what they need", () => {
   const plan = (command: string) => planRclone(command)
-  assert.deepEqual(plan("ls -la"), { uses: false, kinds: [], login: false })
+  assert.deepEqual(plan("ls -la"), { uses: false, programs: [], kinds: [], login: false })
+  assert.deepEqual(plan("sh -c 'rclone lsd gdrive:'").kinds, ["read"])
+  assert.deepEqual(plan("restic -r rclone:gdrive:x backup .").kinds, ["write"])
+  assert.deepEqual(plan("pixi exec --spec restic restic -r rclone:gdrive:x snapshots").kinds, ["read"])
+  assert.deepEqual(plan("restic -r rclone:gdrive:x forget --keep-last 1 --prune").kinds, ["delete"])
+  assert.equal(plan("restic -r /disk snapshots").uses, false)
+  assert.deepEqual(plan("OC_GOOGLE_ACCOUNT=p git push drive").kinds, ["read", "write", "share", "delete"])
+  assert.equal(plan("git push origin").uses, false)
   assert.equal(plan("rclone lsd other:").uses, false)
   assert.equal(plan("rclone copy ./a ./b").uses, false)
   assert.deepEqual(plan("rclone lsd gdrive:").kinds, ["read"])

@@ -12,17 +12,18 @@ export const API_LIBRARY_URL = "https://console.cloud.google.com/apis/library"
 const AUTH = "https://www.googleapis.com/auth/"
 /** Scopes per preset. */
 export const SCOPE_PRESETS = {
-  full: ["openid", "email", `${AUTH}drive`, `${AUTH}documents`, `${AUTH}spreadsheets`, `${AUTH}presentations`],
-  read: ["openid", "email", `${AUTH}drive.readonly`, `${AUTH}documents.readonly`, `${AUTH}spreadsheets.readonly`, `${AUTH}presentations.readonly`],
+  full: ["openid", "email", `${AUTH}drive`, `${AUTH}documents`, `${AUTH}spreadsheets`, `${AUTH}presentations`, `${AUTH}drive.activity.readonly`],
+  read: ["openid", "email", `${AUTH}drive.readonly`, `${AUTH}documents.readonly`, `${AUTH}spreadsheets.readonly`, `${AUTH}presentations.readonly`, `${AUTH}drive.activity.readonly`],
 } as const
 export type Preset = keyof typeof SCOPE_PRESETS | "custom"
 
-/** The four APIs the plugin talks to, with the host each lives on and the path prefix that selects it. */
+/** The APIs the plugin talks to, with the host each lives on and the path prefix that selects it. */
 export const APIS = {
   drive: { host: "www.googleapis.com", prefix: "/drive/v3", service: "drive.googleapis.com", title: "Google Drive API" },
   docs: { host: "docs.googleapis.com", prefix: "/v1", service: "docs.googleapis.com", title: "Google Docs API" },
   sheets: { host: "sheets.googleapis.com", prefix: "/v4", service: "sheets.googleapis.com", title: "Google Sheets API" },
   slides: { host: "slides.googleapis.com", prefix: "/v1", service: "slides.googleapis.com", title: "Google Slides API" },
+  activity: { host: "driveactivity.googleapis.com", prefix: "/v2", service: "driveactivity.googleapis.com", title: "Google Drive Activity API" },
 } as const
 export type Api = keyof typeof APIS
 
@@ -60,12 +61,13 @@ export interface Discovery {
  */
 export const KINDS = ["read", "write", "share", "delete"] as const
 export type Kind = (typeof KINDS)[number]
-export const CAPABILITIES = [...KINDS, "manage", "remove"] as const
+/** overwrite: a restore replaces local files (the replaced ones are kept next to the target). */
+export const CAPABILITIES = [...KINDS, "overwrite", "manage", "remove"] as const
 export type Capability = (typeof CAPABILITIES)[number]
 
-/** Starting point only; users change it in the table. Own reads and edits run; sharing, permanent deletes and removing an account ask. */
+/** Starting point only; users change it in the table. Own reads and edits run; sharing, permanent deletes, restoring over local files and removing an account ask. */
 export function defaultEffect(capability: string): "allow" | "ask" {
-  return ["share", "delete", "remove"].includes(capability) ? "ask" : "allow"
+  return ["share", "delete", "overwrite", "remove"].includes(capability) ? "ask" : "allow"
 }
 
 export const CLIENT_SECRET = "client-secret"
@@ -73,7 +75,9 @@ export const ACCESS = "access-token"
 export const REFRESH = "refresh-token"
 /** { expiresAt, scopes } for the stored tokens. */
 export const TOKEN_META = "token-meta"
-export const SECRET_NAMES = [CLIENT_SECRET, ACCESS, REFRESH, TOKEN_META] as const
+/** The restic password of the account's encrypted backups. Without it they cannot be read, so it is never dropped or replaced silently. */
+export const BACKUP_KEY = "backup-key"
+export const SECRET_NAMES = [CLIENT_SECRET, ACCESS, REFRESH, TOKEN_META, BACKUP_KEY] as const
 export const TOKEN_NAMES = [ACCESS, REFRESH, TOKEN_META] as const
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -146,7 +150,7 @@ export function requestedScopes(account: Account): string[] {
 /** Short setup steps, shown by tools and the GUI. */
 export const SETUP_STEPS = [
   `1. Open ${PERSONAL_MODE_URL} signed in as the Google account to use, choose application type "Desktop app", accept the terms and click Continue. Copy the Client ID and the Client secret (the secret is shown only once).`,
-  `2. Enable the Google Drive, Docs, Sheets and Slides APIs for that project in ${API_LIBRARY_URL} (search each name, click Enable).`,
+  `2. Enable the Google Drive, Docs, Sheets, Slides and Drive Activity APIs for that project in ${API_LIBRARY_URL} (search each name, click Enable).`,
   "3. In OpenCode: google_account_upsert with the clientId (and email), enter the client secret when asked (google_request_secret, or the Google view in Settings), then google_signin.",
 ]
 
@@ -177,7 +181,7 @@ export function explainApiError(status: number, data: unknown, api: Api): string
     const project = (info?.metadata?.consumer ?? "").replace(/^projects\//, "") || /project (\d+)/.exec(error.message ?? "")?.[1]
     return `The ${title} is not enabled in the Google Cloud project of your OAuth client${project ? ` (${project})` : ""}. Enable it at ${API_LIBRARY_URL}/${service}${project ? `?project=${project}` : ""}, wait a minute, then retry.`
   }
-  if (status === 403 && (info?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || error.errors?.some(item => item.reason === "insufficientPermissions"))) return "The sign-in does not include the scope this request needs (e.g. a read-only preset). Change the account's preset and sign in again."
+  if (status === 403 && (info?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || error.errors?.some(item => item.reason === "insufficientPermissions"))) return "The sign-in does not include the scope this request needs (e.g. a read-only preset, or a sign-in from before the scope was added). Check the account's preset, then sign in again (google_signin)."
   return undefined
 }
 
@@ -195,7 +199,7 @@ export function resolveApi(input: string, api?: Api): Target {
   if (/^https?:\/\//i.test(path)) {
     const url = new URL(path)
     const host = Object.entries(APIS).filter(([, value]) => value.host === url.hostname.toLowerCase())
-    if (!host.length) throw new Error(`Only Google Drive, Docs, Sheets and Slides API URLs are allowed (${Object.values(APIS).map(value => value.host).join(", ")})`)
+    if (!host.length) throw new Error(`Only Google Drive, Docs, Sheets, Slides and Drive Activity API URLs are allowed (${Object.values(APIS).map(value => value.host).join(", ")})`)
     path = `${url.pathname}${url.search}`
     const found = detect(path)
     if (!found || APIS[found].host !== url.hostname.toLowerCase()) throw new Error(`${url.hostname} does not serve ${url.pathname}`)
@@ -207,7 +211,7 @@ export function resolveApi(input: string, api?: Api): Target {
     if (api && api !== found) throw new Error(`${path.split("?")[0]} is a ${found} path, not ${api}`)
     return { api: found, path }
   }
-  if (!api) throw new Error(`Cannot tell which API ${path.split("?")[0]} belongs to: start it with /drive/v3, /upload/drive/v3, /v1/documents, /v4/spreadsheets or /v1/presentations, or pass api=drive|docs|sheets|slides`)
+  if (!api) throw new Error(`Cannot tell which API ${path.split("?")[0]} belongs to: start it with /drive/v3, /upload/drive/v3, /v1/documents, /v4/spreadsheets, /v1/presentations or /v2/activity:query, or pass api=drive|docs|sheets|slides|activity`)
   const resolved = `${APIS[api].prefix}${path}`
   if (detect(resolved) !== api) throw new Error(`${path.split("?")[0]} is not a ${api} path`)
   return { api, path: resolved }
@@ -219,6 +223,7 @@ function detect(path: string): Api | undefined {
   if (/^\/v1\/documents(\/|:|$)/.test(p)) return "docs"
   if (/^\/v4\/spreadsheets(\/|:|$)/.test(p)) return "sheets"
   if (/^\/v1\/presentations(\/|:|$)/.test(p)) return "slides"
+  if (/^\/v2\/activity:query$/.test(p)) return "activity"
   return undefined
 }
 
@@ -240,6 +245,8 @@ export function classifyRequest(method: string, target: Target): Kind {
     if (m === "DELETE") return "delete"
     return "write"
   }
+  // The activity log can only be queried.
+  if (target.api === "activity") return "read"
   if (m === "GET" || m === "HEAD") return "read"
   if (m === "DELETE") return "delete"
   if (target.api === "sheets" && m === "POST" && /(:getByDataFilter|\/values:batchGetByDataFilter|\/developerMetadata:search)$/.test(path)) return "read"
@@ -312,8 +319,10 @@ export function contentTypeOf(name: string): string {
 export const RCLONE_REMOTE = "gdrive"
 
 export interface RclonePlan {
-  /** Whether the command uses the `gdrive:` remote with rclone. */
+  /** Whether the command uses the `gdrive:` remote, with rclone or with restic (`rclone:gdrive:…`). */
   readonly uses: boolean
+  /** The command runs rclone or restic at all. */
+  readonly programs: readonly ("rclone" | "restic")[]
   /** Permissions needed, strongest last. */
   readonly kinds: readonly Kind[]
   /** Runs rclone's own interactive setup/login for the remote (which would open a browser and store a token). */
@@ -321,16 +330,24 @@ export interface RclonePlan {
 }
 
 const segments = (command: string) => command.split(/\|\||&&|[|;\n]/).map(part => part.trim()).filter(Boolean)
-const words = (segment: string) => [...segment.replace(/^(\w+=\S*\s+)+/, "").matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3]!)
+const split = (segment: string) => [...segment.replace(/^(\w+=\S*\s+)+/, "").matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3]!)
+/** A segment's words; the script of `sh -c '…'` is split too. */
+const words = (segment: string) => {
+  const argv = split(segment)
+  const script = argv.findIndex((word, i) => /^-[a-z]*c$/.test(word) && /(^|\/)(ba|z|da)?sh$/.test(argv[i - 1] ?? ""))
+  return script < 0 || argv[script + 1] === undefined ? argv : [...argv.slice(0, script + 1), ...split(argv[script + 1]!), ...argv.slice(script + 2)]
+}
 const unquote = (word: string) => word.replace(/^['"]|['"]$/g, "")
 const READ_SUBCOMMANDS = new Set(["ls", "lsd", "lsl", "lsf", "lsjson", "tree", "cat", "size", "about", "check", "cryptcheck", "checksum", "hashsum", "md5sum", "sha1sum", "ncdu", "listremotes", "version", "help", "config", "obscure", "test", "gitannex"])
 const TRANSFER_SUBCOMMANDS = new Set(["copy", "copyto", "sync", "move", "moveto", "bisync", "check", "cryptcheck"])
+const RESTIC_READ = new Set(["cat", "check", "diff", "dump", "find", "list", "ls", "mount", "restore", "snapshots", "stats"])
+const RESTIC_DELETE = new Set(["forget", "prune", "repair", "rewrite"])
 const DELETE_SUBCOMMANDS = new Set(["delete", "deletefile", "purge", "rmdirs", "cleanup"])
 
-/** Where `rclone` starts in a segment's words: run directly, by path, or through a launcher (pixi exec --spec rclone rclone …). */
-function rcloneAt(argv: readonly string[]): number {
+/** Where a program starts in a segment's words: run directly, by path, in `sh -c '…'`, or through a launcher (pixi exec --spec rclone rclone …). */
+function programAt(argv: readonly string[], program: string): number {
   for (let i = 0; i < argv.length; i++) {
-    if ((argv[i]!.split("/").pop() ?? "") !== "rclone") continue
+    if ((unquote(argv[i]!).split("/").pop() ?? "") !== program) continue
     if (i > 0 && /^(--spec|-s|--with|-w|--package|-p)$/.test(argv[i - 1]!)) continue
     return i
   }
@@ -345,13 +362,24 @@ function rcloneAt(argv: readonly string[]): number {
  */
 export function planRclone(command: string, remote = RCLONE_REMOTE): RclonePlan {
   const needed = new Set<Kind>()
+  const programs = new Set<"rclone" | "restic">()
   let login = false
   const ours = (arg: string) => unquote(arg).startsWith(`${remote}:`)
   const noTrash = /--drive-use-trash(=|\s+)(false|0)\b|RCLONE_DRIVE_USE_TRASH=(false|0)\b/i.test(command)
   for (const segment of segments(command)) {
     const argv = words(segment)
-    const at = rcloneAt(argv)
+    const restic = programAt(argv, "restic")
+    if (restic >= 0) {
+      programs.add("restic")
+      if (command.includes(`rclone:${remote}:`)) {
+        const rest = argv.slice(restic + 1).map(unquote)
+        needed.add(rest.some(word => RESTIC_DELETE.has(word)) || (rest.includes("key") && rest.includes("remove")) ? "delete" : rest.some(word => RESTIC_READ.has(word)) && !rest.some(word => /^(backup|init|copy|tag|unlock|key|migrate|recover)$/.test(word)) ? "read" : "write")
+      }
+      continue
+    }
+    const at = programAt(argv, "rclone")
     if (at < 0) continue
+    programs.add("rclone")
     const args = argv.slice(at + 1)
     const positional = args.filter(arg => !arg.startsWith("-"))
     const sub = positional[0] ?? ""
@@ -376,7 +404,9 @@ export function planRclone(command: string, remote = RCLONE_REMOTE): RclonePlan 
     // mount, nfsmount, mkdir, touch, rcat, copyurl, dedupe, settier, rmdir, rc, … change things.
     needed.add(sub === "dedupe" && noTrash ? "delete" : "write")
   }
-  return { uses: needed.size > 0, kinds: sortKinds(needed), login }
+  // A script or another program that uses the remote (git-remote-gcrypt, a backup script): the account is named on purpose, and it may do anything.
+  if (!needed.size && !programs.size && /(?:^|\s)OC_GOOGLE_ACCOUNT=\S/.test(command)) { for (const kind of KINDS) needed.add(kind) }
+  return { uses: needed.size > 0, programs: [...programs], kinds: sortKinds(needed), login }
 }
 
 /** rclone's environment for the remote: type drive, the user's OAuth client and the current token. */

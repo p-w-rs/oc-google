@@ -1,12 +1,15 @@
-import { createWriteStream } from "node:fs"
-import { mkdir, open, readFile, stat } from "node:fs/promises"
-import { basename, dirname, join } from "node:path"
+import { constants, createWriteStream } from "node:fs"
+import { access, mkdir, open, readFile, stat } from "node:fs/promises"
+import { basename, delimiter, dirname, join } from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { PolicyStore, Redactor, SecretRequests, Serial, Vault, type PermissionBridge, type ShellCaller, type Supply } from "oc-secure-kit"
+import { fileURLToPath } from "node:url"
+import { PolicyStore, Redactor, SecretRequests, Serial, ToolEnv, Vault, type PermissionBridge, type ShellCaller, type Supply } from "oc-secure-kit"
+import { Backups } from "./backup.js"
 import {
-  ACCESS, APIS, CLIENT_SECRET, contentTypeOf, DEFAULT_AUTH_URL, DEFAULT_REVOKE_URL, DEFAULT_TOKEN_URL, explainApiError, explainSignInError, exportFormat,
-  GOOGLE_SECRET_PATTERNS, planRclone, RCLONE_REMOTE, rcloneEnv, REFRESH, requestedScopes, SECRET_NAMES, TOKEN_META, TOKEN_NAMES, type Account, type Api, type Discovery, type Target,
+  ACCESS, APIS, BACKUP_KEY, CLIENT_SECRET, contentTypeOf, DEFAULT_AUTH_URL, DEFAULT_REVOKE_URL, DEFAULT_TOKEN_URL, explainApiError, explainSignInError, exportFormat,
+  GOOGLE_SECRET_PATTERNS, planRclone, RCLONE_REMOTE, rcloneEnv, REFRESH, requestedScopes, SECRET_NAMES, TOKEN_META, TOKEN_NAMES, type Account, type Api, type Discovery,
+  type RclonePlan, type Target,
 } from "./model.js"
 import { refreshGrant, revoke, SignInError, startBrowser, type Endpoint, type Grant, type PendingSignIn } from "./oauth.js"
 import { AccountStore } from "./store.js"
@@ -15,6 +18,7 @@ export const PLUGIN_ID = "oc-google"
 /** Drive: multipart up to 5 MB, resumable above. Resumable chunks must be multiples of 256 KiB. */
 export const MULTIPART_LIMIT = 5 * 1024 * 1024
 export const CHUNK = 32 * 256 * 1024
+const TOOLS_MANIFEST = fileURLToPath(new URL("../tools/", import.meta.url))
 const FILE_FIELDS = "id,name,mimeType,size,parents,webViewLink,modifiedTime"
 
 export interface SignInState {
@@ -36,8 +40,12 @@ export interface ServiceOptions {
   readonly authUrl?: string
   readonly tokenUrl?: string
   readonly revokeUrl?: string
-  /** One base URL for all four APIs instead of their Google hosts (tests). */
+  /** One base URL for all APIs instead of their Google hosts (tests). */
   readonly apiBase?: string
+  /** Where the plugin's own rclone and restic are installed; default `<data>/tools`. */
+  readonly toolsDirectory?: string
+  /** A local folder that stands in for Drive in backups (tests). */
+  readonly backupFolder?: string
 }
 
 export interface UploadInput {
@@ -53,6 +61,9 @@ export interface UploadInput {
 export class GoogleService {
   readonly redactor = new Redactor()
   readonly signIns = new Map<string, SignInState>()
+  /** The plugin's own rclone and restic. */
+  readonly tools: ToolEnv
+  readonly backups: Backups
   #bridge?: PermissionBridge
   #redactorStale = false
   #refreshing = new Map<string, Serial>()
@@ -63,14 +74,18 @@ export class GoogleService {
     readonly vault: Vault,
     readonly policy: PolicyStore,
     readonly requests: SecretRequests,
-    readonly options: Required<Omit<ServiceOptions, "apiBase">> & { apiBase?: string },
-  ) {}
+    readonly options: Required<Pick<ServiceOptions, "authUrl" | "tokenUrl" | "revokeUrl">> & ServiceOptions,
+  ) {
+    this.tools = new ToolEnv({ plugin: PLUGIN_ID, manifestDir: TOOLS_MANIFEST, dir: options.toolsDirectory ?? join(dir, "tools") })
+    this.backups = new Backups(this)
+  }
 
   static async open(dir: string, options: ServiceOptions = {}): Promise<GoogleService> {
     const [store, vault, policy, requests] = await Promise.all([AccountStore.open(dir), Vault.open({ dir, plugin: PLUGIN_ID }), PolicyStore.open(dir), SecretRequests.open(dir)])
     const service = new GoogleService(dir, store, vault, policy, requests, {
       authUrl: options.authUrl ?? DEFAULT_AUTH_URL, tokenUrl: options.tokenUrl ?? DEFAULT_TOKEN_URL, revokeUrl: options.revokeUrl ?? DEFAULT_REVOKE_URL,
       ...(options.apiBase && { apiBase: options.apiBase.replace(/\/+$/, "") }),
+      ...(options.toolsDirectory && { toolsDirectory: options.toolsDirectory }), ...(options.backupFolder && { backupFolder: options.backupFolder }),
     })
     await service.refreshRedactor()
     vault.onChange(() => { service.#redactorStale = true })
@@ -346,16 +361,25 @@ export class GoogleService {
     await this.refreshRedactor()
   }
 
-  /** Removes an account: revokes its grant (best effort), then deletes its settings, secrets and permissions. */
-  async removeAccount(account: Account): Promise<void> {
+  /** Deletes an account's secrets except its backup key: without it the encrypted backups in Drive are lost. */
+  async forgetSecrets(account: Account): Promise<{ keptBackupKey: boolean }> {
+    const key = await this.vault.get(account.id, BACKUP_KEY)
+    if (!key) { await this.vault.deleteEntity(account.id); return { keptBackupKey: false } }
+    for (const name of SECRET_NAMES) if (name !== BACKUP_KEY) await this.vault.delete(account.id, name)
+    return { keptBackupKey: true }
+  }
+
+  /** Removes an account: revokes its grant (best effort), then deletes its settings, secrets (not the backup key) and permissions. */
+  async removeAccount(account: Account): Promise<{ keptBackupKey: boolean }> {
     this.signIns.get(account.id)?.flow.cancel()
     this.signIns.delete(account.id)
     await this.signOut(account, { revoke: true })
     await this.store.remove(account.id)
-    await this.vault.deleteEntity(account.id)
+    const kept = await this.forgetSecrets(account)
     await this.policy.removeEntity(account.id)
     await this.requests.remove({ entity: account.id })
     await this.refreshRedactor()
+    return kept
   }
 
   /** The user's own rclone config, if it defines a remote with our name (then we leave rclone alone). */
@@ -368,38 +392,54 @@ export class GoogleService {
     return undefined
   }
 
+  /** The environment that defines the `gdrive:` rclone remote for one process. rclone renews the token itself; nothing is written to disk. */
+  async rcloneRemote(account: Account): Promise<Record<string, string>> {
+    if (this.options.backupFolder) return { RCLONE_CONFIG_GDRIVE_TYPE: "alias", RCLONE_CONFIG_GDRIVE_REMOTE: this.options.backupFolder }
+    const accessToken = await this.accessToken(account)
+    const meta = await this.vault.get(account.id, TOKEN_META)
+    const expiresAt = meta ? (JSON.parse(meta) as { expiresAt?: number }).expiresAt ?? Date.now() + 30 * 60_000 : Date.now() + 30 * 60_000
+    const { clientSecret } = await this.endpoint(account)
+    const readOnly = !requestedScopes(account).includes("https://www.googleapis.com/auth/drive")
+    return rcloneEnv(RCLONE_REMOTE, account.clientId!, clientSecret, accessToken, await this.vault.get(account.id, REFRESH), expiresAt, readOnly)
+  }
+
+  /** The plugin's own rclone and restic, for a command that uses the remote, or one that would not find the program otherwise. */
+  async #ownTools(plan: RclonePlan, env: NodeJS.ProcessEnv): Promise<string[]> {
+    if (!plan.uses) {
+      const folders = (env.PATH ?? "").split(delimiter).filter(Boolean)
+      const missing = await Promise.all(plan.programs.map(async program => !(await Promise.all(folders.map(folder => access(join(folder, program), constants.X_OK).then(() => true, () => false)))).some(Boolean)))
+      if (!missing.some(Boolean)) return []
+    }
+    const shims = await this.tools.shims().catch(() => undefined)
+    return shims ? [shims] : []
+  }
+
   /**
    * Supplies the `gdrive:` rclone remote (the signed-in account's OAuth client and token, only in that command's
-   * environment, nothing on disk) to rclone commands that use it, after a permission check. Other commands are untouched.
+   * environment, nothing on disk) to rclone and restic commands that use it, after a permission check, and puts the
+   * plugin's own rclone and restic on their PATH. Other commands are untouched.
    */
   async prepareCommand(command: string, caller: ShellCaller, env: NodeJS.ProcessEnv = process.env): Promise<Supply | undefined> {
     const plan = planRclone(command)
-    if (!plan.uses) return undefined
+    const path = plan.uses || plan.programs.length ? await this.#ownTools(plan, env) : []
+    if (!plan.uses) return path.length ? { env: {}, notes: [], secrets: false, path } : undefined
     const notes: string[] = []
+    const without = (note: string): Supply => ({ env: {}, notes: [...notes, note], secrets: false, ...(path.length && { path }) })
     const ran = "The command ran without the plugin's Google sign-in."
     const conflict = await this.#userDefinesRemote(RCLONE_REMOTE, env)
-    if (conflict) return { env: {}, notes: [`Your own rclone config (${conflict}) defines [${RCLONE_REMOTE}], so it is used as it is. To use the plugin's sign-in instead, rename that remote.`], secrets: false }
+    if (conflict) return without(`Your own rclone config (${conflict}) defines [${RCLONE_REMOTE}], so it is used as it is. To use the plugin's sign-in instead, rename that remote.`)
     if (plan.login) notes.push(`No rclone login is needed for ${RCLONE_REMOTE}: the plugin supplies the signed-in Google account to every rclone command (rclone config reconnect/create would open a browser).`)
     let account: Account
     try { account = await this.pick(/(?:^|\s)OC_GOOGLE_ACCOUNT=([A-Za-z0-9._@-]+)/.exec(command)?.[1]) }
-    catch (error) { return { env: {}, notes: [...notes, `${(error as Error).message} ${ran}`], secrets: false } }
-    if (!(await this.signedIn(account))) return { env: {}, notes: [...notes, `${account.id} is not signed in: google_signin account=${account.id}. ${ran}`], secrets: false }
+    catch (error) { return without(`${(error as Error).message} ${ran}`) }
+    if (!(await this.signedIn(account))) return without(`${account.id} is not signed in: google_signin account=${account.id}. ${ran}`)
     const metadata = { command: command.length > 300 ? `${command.slice(0, 300)}…` : command, account: account.email ?? account.id }
     for (const capability of plan.kinds) {
       try { await this.bridge.check({ sessionID: caller.sessionID, ...(caller.agent && { agent: caller.agent }), ...(caller.source && { source: caller.source }), capability, entities: [account.id], metadata }) }
-      catch (error) { return { env: {}, notes: [...notes, `${capability} on ${account.id}: not granted (${(error as Error).message.split("\n")[0]}). ${ran}`], secrets: false } }
+      catch (error) { return without(`${capability} on ${account.id}: not granted (${(error as Error).message.split("\n")[0]}). ${ran}`) }
     }
-    try {
-      const accessToken = await this.accessToken(account)
-      const meta = await this.vault.get(account.id, TOKEN_META)
-      const expiresAt = meta ? (JSON.parse(meta) as { expiresAt?: number }).expiresAt ?? Date.now() + 30 * 60_000 : Date.now() + 30 * 60_000
-      const { clientSecret } = await this.endpoint(account)
-      const readOnly = !requestedScopes(account).includes("https://www.googleapis.com/auth/drive")
-      const supplied = rcloneEnv(RCLONE_REMOTE, account.clientId!, clientSecret, accessToken, await this.vault.get(account.id, REFRESH), expiresAt, readOnly)
-      return { env: supplied, notes, secrets: true, mask: GOOGLE_SECRET_PATTERNS }
-    } catch (error) {
-      return { env: {}, notes: [...notes, `${(error as Error).message} ${ran}`], secrets: false }
-    }
+    try { return { env: await this.rcloneRemote(account), notes, secrets: true, mask: GOOGLE_SECRET_PATTERNS, ...(path.length && { path }) } }
+    catch (error) { return without(`${(error as Error).message} ${ran}`) }
   }
 
   async syncRedactor(): Promise<void> {
@@ -410,5 +450,5 @@ export class GoogleService {
     this.redactor.replaceAll((await this.vault.values()).filter(item => item.name !== TOKEN_META && (SECRET_NAMES as readonly string[]).includes(item.name)).map(item => [`${item.entity}/${item.name}`, item.value] as const))
   }
 
-  dispose(): void { for (const state of this.signIns.values()) state.flow.cancel() }
+  dispose(): void { this.backups.dispose(); for (const state of this.signIns.values()) state.flow.cancel() }
 }

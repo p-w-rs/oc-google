@@ -1,10 +1,13 @@
 import type { ToolContext } from "@opencode/plugin/promise/tool"
-import { isAbsolute, resolve } from "node:path"
-import { APIS, classifyRequest, CLIENT_SECRET, CONVERT, mergeAccount, normalizeAccount, PERSONAL_MODE_URL, requestedScopes, resolveApi, SETUP_STEPS, validAccountId, type Account, type Api, type Discovery } from "./model.js"
+import { homedir } from "node:os"
+import { basename, isAbsolute, join, resolve } from "node:path"
+import { APIS, BACKUP_KEY, classifyRequest, CLIENT_SECRET, CONVERT, mergeAccount, normalizeAccount, PERSONAL_MODE_URL, requestedScopes, resolveApi, SETUP_STEPS, validAccountId, type Account, type Api, type Discovery } from "./model.js"
+import type { BackupStyle, Job } from "./backup.js"
 import type { GoogleService } from "./service.js"
 
 export const TOOL_NAMES = [
   "google_list", "google_api", "google_download", "google_upload",
+  "google_backup", "google_backup_list", "google_restore", "google_backup_prune",
   "google_account_upsert", "google_account_remove", "google_signin", "google_refresh", "google_request_secret",
 ] as const
 
@@ -23,6 +26,7 @@ const ALLOWED_HEADERS = /^(if-match|if-none-match)$/i
 export const USAGE = [
   "Load the 'google' skill before non-trivial Google Drive, Docs, Sheets or Slides work.",
   "google_api calls the Drive v3, Docs, Sheets and Slides REST APIs as the user (e.g. api=drive GET files with q, fields, pageSize; api=docs GET documents/{id}; api=sheets GET spreadsheets/{id}/values/Sheet1!A1:D20). Always pass fields= on Drive to keep results small. google_download / google_upload move files (export Docs/Sheets/Slides to docx, xlsx, pptx, pdf, md, csv …; upload can convert to Google formats).",
+  "google_backup backs up a local folder to Drive (mirror: ordinary files with dated old versions; encrypted: snapshots). google_backup_list shows backups, google_restore brings files back, google_backup_prune removes old ones.",
   "Changing who has access (sharing, ownership) and permanent deletes ask the user by default; trashing is an ordinary edit.",
 ].join("\n")
 
@@ -56,10 +60,27 @@ export function createTools(service: GoogleService, sessionDirectory: (sessionID
     service.bridge.check({ ...caller(context), capability, entities: [entity], ...(metadata && { metadata }) })
   const localPath = async (path: string, context: ToolContext) => {
     if (isAbsolute(path)) return path
+    if (path === "~" || path.startsWith("~/")) return join(homedir(), path.slice(1))
     const base = await sessionDirectory(context.sessionID).catch(() => undefined)
     if (!base) throw new Error("Pass an absolute local path (the session directory is unknown)")
     return resolve(base, path) + (/[/\\]$/.test(path) ? "/" : "")
   }
+  const caption = (bytes: number) => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} kB` : bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(2)} GB`
+  const keyNote = async (account: Account) => (await service.backups.keyCopied(account)) ? {} : { tellUser: `Save a copy of the backup key in your password manager: Settings › Accounts › Google › Copy backup key (or /google). It exists only on this computer; if it is lost, the encrypted backups cannot be opened.` }
+  /** Waits a while for a job; a longer one goes on in the background. */
+  const settle = async (job: Job, wait: number, context: ToolContext) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stop: (() => void) | undefined
+    await Promise.race([job.done, new Promise<void>(resolve => { timer = setTimeout(resolve, wait * 1000); stop = resolve; context.signal?.addEventListener("abort", stop, { once: true }) })])
+    clearTimeout(timer)
+    if (stop) context.signal?.removeEventListener("abort", stop)
+    if (job.status === "failed") throw new Error(job.error)
+    return job.status === "done" ? { status: "done", ...(job.result as object) }
+      : { status: "running", job: `${job.kind} ${job.name}`, ...(job.progress && { progress: job.progress }), next: `It goes on in the background: google_backup_list name=${JSON.stringify(job.name)} shows progress and the result. Set a reminder rather than polling.` }
+  }
+  const WAIT = { type: "integer", minimum: 0, maximum: 600, description: "Seconds to wait for the result (default 90); longer jobs go on in the background" }
+  const NAME_INPUT = { type: "string", minLength: 1, maxLength: 64, description: "The backup's name, as google_backup_list shows it" }
+  const COMPUTER = { type: "string", maxLength: 64, description: "Whose backup (default: this computer)" }
   const tellSecret = (account: Account) => `Please enter the OAuth client secret of ${account.id}'s Desktop app client (${account.clientId ?? "client ID not set yet"}) in OpenCode: Settings → Google (or /google in a session) → Enter client secret, or in a terminal in the oc-google folder: pixi run secret-set ${account.id}. It is shown when the client is created at ${PERSONAL_MODE_URL}; if you no longer have it, add a new secret to the client in Google Auth Platform → Clients.`
 
   return [
@@ -75,7 +96,7 @@ export function createTools(service: GoogleService, sessionDirectory: (sessionID
         const accounts = await Promise.all((await service.store.list()).map(async account => {
           const signedIn = await service.signedIn(account)
           const discovery = signedIn ? await service.rediscover(account) : await service.store.discovery(account.id)
-          const may = Object.fromEntries(await Promise.all(["read", "write", "share", "delete"].map(async capability =>
+          const may = Object.fromEntries(await Promise.all(["read", "write", "share", "delete", "overwrite"].map(async capability =>
             [capability, (await service.bridge.effect({ ...caller(context), capability, entity: account.id })).effect] as const)))
           const signIn = service.signIns.get(account.id)
           const secret = await service.secretStatus(account)
@@ -97,7 +118,7 @@ export function createTools(service: GoogleService, sessionDirectory: (sessionID
     },
     {
       name: "google_api",
-      description: () => "Call the Google Drive v3, Docs v1, Sheets v4 or Slides v1 REST API as the signed-in user. api: drive|docs|sheets|slides with a path relative to it (files, files/{id}, documents/{id}:batchUpdate, spreadsheets/{id}/values/A1:C9), or a full path (/drive/v3/…, /upload/drive/v3/…, /v1/documents/…, /v4/spreadsheets/…, /v1/presentations/…). query: URL parameters (q, fields, pageSize, pageToken, supportsAllDrives, valueInputOption, …). body: JSON. headers: If-Match / If-None-Match only. Sharing changes and permanent deletes ask the user by default.",
+      description: () => "Call the Google Drive v3, Docs v1, Sheets v4, Slides v1 or Drive Activity v2 REST API as the signed-in user. api: drive|docs|sheets|slides|activity with a path relative to it (files, files/{id}, documents/{id}:batchUpdate, spreadsheets/{id}/values/A1:C9), or a full path (/drive/v3/…, /upload/drive/v3/…, /v1/documents/…, /v4/spreadsheets/…, /v1/presentations/…). Who changed what: api=activity POST activity:query. query: URL parameters (q, fields, pageSize, pageToken, supportsAllDrives, valueInputOption, …). body: JSON. headers: If-Match / If-None-Match only. Sharing changes and permanent deletes ask the user by default.",
       input: {
         type: "object",
         properties: {
@@ -172,6 +193,104 @@ export function createTools(service: GoogleService, sessionDirectory: (sessionID
       },
     },
     {
+      name: "google_backup",
+      description: () => "Back up a local folder to Google Drive (Backups/<computer>/<name>), then check it. Run it again with the same name to update: only changes are uploaded and earlier states stay restorable. style (needed the first time): mirror = ordinary files the user can open in Drive, old versions kept by date; encrypted = restic snapshots only the user's backup key opens (for private data, many small files, or exact permissions). node_modules, .pixi, .venv, __pycache__ and .DS_Store are skipped; exclude adds more. Ask the user which style when they have not said.",
+      input: {
+        type: "object",
+        properties: {
+          account: ACCOUNT, source: { type: "string", minLength: 1, maxLength: 1000, description: "The local folder" },
+          name: { type: "string", minLength: 1, maxLength: 64, description: "Default: the folder's name" }, style: { type: "string", enum: ["mirror", "encrypted"] },
+          exclude: { type: "array", maxItems: 50, items: { type: "string", maxLength: 300 }, description: "Names or patterns at any depth (dist, *.log) or paths from the folder's root (/data/raw). Remembered for the next backups; pass the whole list to change it" },
+          sourceMoved: { type: "boolean", description: "The same backup, but its folder is now at source" },
+          stop: { type: "boolean", description: "Stop the running job of this name instead" }, wait: WAIT,
+        },
+        required: ["source"], additionalProperties: false,
+      },
+      execute: async (input: { account?: string; source: string; name?: string; style?: BackupStyle; exclude?: string[]; sourceMoved?: boolean; stop?: boolean; wait?: number }, context) => {
+        const account = await service.pick(input.account)
+        const source = await localPath(input.source, context)
+        await check(context, "write", account.id, { request: `${input.stop ? "stop the backup of" : "back up"} ${source}${input.name ? ` as ${input.name}` : ""}${input.style ? ` (${input.style})` : ""}` })
+        if (input.stop) {
+          const name = input.name ?? basename(source)
+          const job = service.backups.job(account, name)
+          if (job?.status !== "running") throw new Error(`Nothing is running for ${name}`)
+          job.cancel()
+          await job.done
+          return json({ stopped: `${job.kind} ${name}`, note: "What was already uploaded stays; the next backup continues from there." })
+        }
+        const result = await settle(await service.backups.backup(account, { ...input, source }), input.wait ?? 90, context)
+        return json({ ...result, ...((result as { style?: string }).style === "encrypted" && await keyNote(account)) })
+      },
+    },
+    {
+      name: "google_backup_list",
+      description: () => "Show the backups in Google Drive: for every computer, what each one is of, its style, when it last ran and whether that was complete, plus jobs running now. With name: every restorable state (snapshot id and time) of that backup, newest first.",
+      input: { type: "object", properties: { account: ACCOUNT, name: NAME_INPUT, computer: COMPUTER }, additionalProperties: false },
+      execute: async (input: { account?: string; name?: string; computer?: string }, context) => {
+        const account = await service.pick(input.account)
+        await check(context, "read", account.id, { request: `list backups${input.name ? ` of ${input.name}` : ""}` })
+        const here = await service.backups.computer()
+        const jobs = [...service.backups.jobs.values()].filter(job => job.account === account.id && (!input.name || job.name === input.name))
+          .map(job => ({ job: `${job.kind} ${job.name}`, status: job.status, started: job.started, ...(job.progress && { progress: job.progress }), ...(job.error && { error: job.error }), ...(job.status === "done" && { result: job.result }) }))
+        if (input.name) {
+          const info = await service.backups.info(account, input.computer ?? here, input.name)
+          if (!info) { if (jobs.length) return json({ jobs }); throw new Error(`No backup ${JSON.stringify(input.name)} of ${input.computer ?? here}; google_backup_list without name shows them all`) }
+          const snapshots = await service.backups.snapshots(account, info)
+          return json({ ...info, snapshots: snapshots.slice(0, 100), ...(snapshots.length > 100 && { more: snapshots.length - 100 }), ...(jobs.length && { jobs }) })
+        }
+        const all = (await service.backups.all(account)).filter(info => !input.computer || info.computer === input.computer)
+        return json({
+          thisComputer: here, backups: all.map(({ format: _, last, ...info }) => ({ ...info, last: last ?? "never finished" })), ...(jobs.length && { jobs }),
+          ...(all.some(info => info.style === "encrypted" && info.computer === here) && await keyNote(account)),
+        })
+      },
+    },
+    {
+      name: "google_restore",
+      description: () => "Bring files back from a backup in Google Drive. Without apply it only shows what would happen. snapshot: an id from google_backup_list (default: the newest); path: only this file or folder inside the backup; to: the target folder (default: a new folder next to the original). Files are fetched and checked before they appear there. If files in the target would be replaced, the user is asked, and the replaced ones are kept next to the target; nothing is deleted.",
+      input: {
+        type: "object",
+        properties: {
+          account: ACCOUNT, name: NAME_INPUT, computer: COMPUTER, snapshot: { type: "string", maxLength: 64 }, path: { type: "string", maxLength: 2000 },
+          to: { type: "string", maxLength: 1000 }, apply: { type: "boolean", description: "Restore now (default: preview only)" }, wait: WAIT,
+        },
+        required: ["name"], additionalProperties: false,
+      },
+      execute: async (input: { account?: string; name: string; computer?: string; snapshot?: string; path?: string; to?: string; apply?: boolean; wait?: number }, context) => {
+        const account = await service.pick(input.account)
+        await check(context, "read", account.id, { request: `${input.apply ? "restore" : "preview restoring"} ${input.name}${input.path ? `/${input.path}` : ""}${input.to ? ` to ${input.to}` : ""}` })
+        const { to: _, ...rest } = input
+        const plan = await service.backups.planRestore(account, { ...rest, ...(input.to && { to: (await localPath(input.to, context)).replace(/(.)\/+$/, "$1") }) })
+        const shown = {
+          from: `${plan.info.computer}/${plan.info.name}`, snapshot: plan.snapshot.id, backedUpAt: plan.snapshot.at, to: plan.target, files: plan.files, size: caption(plan.bytes),
+          sample: plan.entries.filter(entry => !entry.dir).slice(0, 20).map(entry => entry.path.replace(/\.rclonelink$/, "")),
+          ...(plan.replaces.length && { replaces: plan.replaces.length, replacesSample: plan.replaces.slice(0, 20) }),
+        }
+        if (!input.apply) return json({ preview: shown, next: `Nothing was restored yet. To do it: the same call with snapshot=${plan.snapshot.id}, to=${JSON.stringify(plan.target)} and apply=true.` })
+        if (plan.replaces.length) await check(context, "overwrite", account.id, { request: `restore ${plan.info.name} over ${plan.replaces.length} file(s) in ${plan.target}`, files: plan.replaces.slice(0, 20).join(", ") })
+        return json(await settle(service.backups.restore(account, plan), input.wait ?? 90, context))
+      },
+    },
+    {
+      name: "google_backup_prune",
+      description: () => "Remove old states of a backup in Google Drive to save space: keepLast (number of newest ones) and/or keepDays; the newest always stays. Without apply it only shows what would go. Asks the user by default; removed data goes to the Drive trash for 30 days.",
+      input: {
+        type: "object",
+        properties: { account: ACCOUNT, name: NAME_INPUT, computer: COMPUTER, keepLast: { type: "integer", minimum: 1, maximum: 10000 }, keepDays: { type: "integer", minimum: 1, maximum: 36500 }, apply: { type: "boolean", description: "Remove now (default: preview only)" }, wait: WAIT },
+        required: ["name"], additionalProperties: false,
+      },
+      execute: async (input: { account?: string; name: string; computer?: string; keepLast?: number; keepDays?: number; apply?: boolean; wait?: number }, context) => {
+        const account = await service.pick(input.account)
+        await check(context, "read", account.id, { request: `look at old backups of ${input.name}` })
+        const plan = await service.backups.planPrune(account, input)
+        const shown = { backup: `${plan.info.computer}/${plan.info.name}`, remove: plan.remove.map(item => ({ id: item.id, at: item.at })).slice(0, 100), removeCount: plan.remove.length, keepCount: plan.keep.length }
+        if (!plan.remove.length) return json({ ...shown, note: "Nothing to remove." })
+        if (!input.apply) return json({ preview: shown, next: "Nothing was removed yet. Show the user, then repeat with apply=true." })
+        await check(context, "delete", account.id, { request: `remove ${plan.remove.length} old backup(s) of ${plan.info.computer}/${plan.info.name}, keep ${plan.keep.length}` })
+        return json(await settle(service.backups.prune(account, plan), input.wait ?? 90, context))
+      },
+    },
+    {
       name: "google_account_upsert",
       description: () => "Create or update a Google account (fields merge; null clears). clientId: the OAuth client ID of the user's own Desktop app client (Personal mode), ….apps.googleusercontent.com. email: the Google account (pre-fills sign-in). preset: full (read and write Drive, Docs, Sheets, Slides) or read; custom with scopes=[…]. Never pass the client secret or any token here: the user enters the secret after google_request_secret.",
       input: {
@@ -192,6 +311,7 @@ export function createTools(service: GoogleService, sessionDirectory: (sessionID
         await check(context, "manage", id, { operation: existing ? "update" : "create" })
         if (rename !== undefined && !existing) throw new Error(`Cannot rename: no account ${id}`)
         const target = rename ?? id
+        if (target !== id && await service.vault.has(target, BACKUP_KEY)) throw new Error(`${target} still has the backup key of a removed account with that name; choose another name`)
         if (target !== id) await check(context, "manage", validAccountId(target), { operation: "rename", from: id })
         const saved = await service.store.put(normalizeAccount({ ...mergeAccount(existing, patch), id: target }), existing && target !== id ? id : undefined)
         if (existing && target !== id) { await service.vault.renameEntity(id, target); await service.policy.renameEntity(id, target); await service.requests.remove({ entity: id }) }
@@ -206,13 +326,13 @@ export function createTools(service: GoogleService, sessionDirectory: (sessionID
     },
     {
       name: "google_account_remove",
-      description: () => "Delete a Google account from this plugin with its stored client secret, sign-in and permission settings (and revoke the plugin's access at Google). Asks the user by default. Does not change any files.",
+      description: () => "Delete a Google account from this plugin with its stored client secret, sign-in and permission settings (and revoke the plugin's access at Google); the key of its encrypted backups is kept. Asks the user by default. Does not change any files.",
       input: { type: "object", properties: { account: { type: "string" } }, required: ["account"], additionalProperties: false },
       execute: async (input: { account: string }, context) => {
         const account = await service.pick(input.account)
         await check(context, "remove", account.id)
-        await service.removeAccount(account)
-        return json({ removed: account.id })
+        const { keptBackupKey } = await service.removeAccount(account)
+        return json({ removed: account.id, ...(keptBackupKey && { note: `The key of its encrypted backups is kept on this computer; an account added again as ${account.id} uses it.` }) })
       },
     },
     {
